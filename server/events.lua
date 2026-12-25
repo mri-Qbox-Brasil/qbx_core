@@ -35,12 +35,18 @@ AddEventHandler('playerJoining', function()
 end)
 
 ---@param reason string
-AddEventHandler('playerDropped', function(reason)
+---@param clientDropReason integer
+AddEventHandler('playerDropped', function(reason, _, clientDropReason)
     local src = source --[[@as string]]
+    QBX.Player_Buckets[src] = nil
     local license = GetPlayerIdentifierByType(src, 'license2') or GetPlayerIdentifierByType(src, 'license')
-    if license then usedLicenses[license] = nil end
+    if license then
+        usedLicenses[license] = nil
+        if queue and clientDropReason ~= 1 then -- 1 = dropped by a script, e.g. kicked or banned
+            queue.markPlayerLeft(license)
+        end
+    end
     if not QBX.Players[src] then return end
-    GlobalState.PlayerCount = GetNumPlayerIndices()
     local player = QBX.Players[src]
     player.PlayerData.lastLoggedOut = os.time()
     logger.log({
@@ -52,9 +58,7 @@ AddEventHandler('playerDropped', function(reason)
     })
     TriggerEvent('QBCore:Server:PlayerDropped', player)
     player.Functions.Save()
-    QBX.Player_Buckets[player.PlayerData.license] = nil
     QBX.UnregisterPlayer(src)
-    QBX.Players[src] = nil
 end)
 
 ---@param source Source|string
@@ -104,6 +108,8 @@ local function onPlayerConnecting(name, _, deferrals)
 
     local databaseTime = os.clock()
     local databasePromise = promise.new()
+    -- set when a check below already refused the connection with its own message
+    local rejected = false
 
     -- conduct database-dependant checks
     CreateThread(function()
@@ -120,15 +126,17 @@ local function onPlayerConnecting(name, _, deferrals)
         local success, err = pcall(function()
             local isBanned, Reason = IsPlayerBanned(src --[[@as Source]])
             if isBanned then
+                rejected = true
                 Wait(0) -- Mandatory wait
                 deferrals.done(Reason)
             end
         end)
 
-        if serverConfig.whitelist and success then
+        if serverConfig.whitelist and success and not rejected then
             deferrals.update(locale('info.checking_whitelisted', name))
             success, err = pcall(function()
                 if not IsWhitelisted(src --[[@as Source]]) then
+                    rejected = true
                     Wait(0) -- Mandatory wait
                     deferrals.done(locale('error.not_whitelisted'))
                 end
@@ -148,6 +156,9 @@ local function onPlayerConnecting(name, _, deferrals)
 
     -- wait for database to finish
     databasePromise:next(function()
+        -- the player was already refused (banned or not whitelisted), don't queue them
+        if rejected then return end
+
         deferrals.update(locale('info.join_server', name, serverName))
 
         -- Mandatory wait

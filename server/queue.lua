@@ -35,6 +35,7 @@ for i = 1, #config.subQueues do
         cardOptions = config.subQueues[i].cardOptions,
         positions = {},
         size = 0,
+        graceSize = 0,
     }
 end
 
@@ -45,13 +46,24 @@ local totalQueueSize = 0
 
 ---@param license string
 ---@param subQueueIndex number
-local function enqueue(license, subQueueIndex)
+---@param subQueuePos number
+local function insertIntoSubQueue(license, subQueueIndex, subQueuePos)
     local subQueue = subQueues[subQueueIndex]
 
-    subQueue.size += 1
-    subQueue.positions[license] = subQueue.size
+    -- move back the players at or after the inserted position in the same sub-queue
+    if subQueuePos <= subQueue.size then
+        for k, v in pairs(subQueue.positions) do
+            if v >= subQueuePos then
+                subQueue.positions[k] = v + 1
+                playerDatas[k].globalPos += 1
+            end
+        end
+    end
 
-    local globalPos = subQueue.size
+    subQueue.size += 1
+    subQueue.positions[license] = subQueuePos
+
+    local globalPos = subQueuePos
     -- increase set the global position of the current player by the sizes of sub-queues the player comes after
     for i = 1, subQueueIndex - 1 do
         globalPos += subQueues[i].size
@@ -73,10 +85,31 @@ local function enqueue(license, subQueueIndex)
 end
 
 ---@param license string
+---@param subQueueIndex number
+local function enqueue(license, subQueueIndex)
+    insertIntoSubQueue(license, subQueueIndex, subQueues[subQueueIndex].size + 1)
+end
+
+---Places the player behind other grace period players at the front of the sub-queue.
+---@param license string
+---@param subQueueIndex number
+local function enqueueInGracePeriod(license, subQueueIndex)
+    local subQueue = subQueues[subQueueIndex]
+    subQueue.graceSize += 1
+    insertIntoSubQueue(license, subQueueIndex, subQueue.graceSize)
+    playerDatas[license].inGracePeriod = true
+end
+
+---@param license string
 local function dequeue(license)
-    local subQueueIndex = playerDatas[license].subQueueIndex
+    local data = playerDatas[license]
+    local subQueueIndex = data.subQueueIndex
     local subQueue = subQueues[subQueueIndex]
     local subQueuePos = subQueue.positions[license]
+
+    if data.inGracePeriod then
+        subQueue.graceSize -= 1
+    end
 
     subQueue.size -= 1
     subQueue.positions[license] = nil
@@ -149,31 +182,35 @@ local function updatePlayerJoining(source, license)
     joiningPlayers[license] = { source = source, timestamp = os.time() }
 end
 
----@type table<string, true>
-local timingOut = {}
+local gracePeriodSeconds = config.gracePeriodSeconds or 0
+
+---Player license to the time they left the server.
+---@type table<string, integer>
+local leftAt = {}
 
 ---@param license string
----@return boolean shouldDequeue
-local function awaitPlayerTimeout(license)
-    timingOut[license] = true
+local function markPlayerLeft(license)
+    if gracePeriodSeconds <= 0 then return end
 
-    Wait(config.timeoutSeconds * 1000)
-
-    -- if timeout data wasn't consumed then the player hasn't reconnected
-    if timingOut[license] then
-        timingOut[license] = nil
-        return true
+    local now = os.time()
+    for k, v in pairs(leftAt) do
+        if now - v > gracePeriodSeconds then
+            leftAt[k] = nil
+        end
     end
 
-    return false
+    leftAt[license] = now
 end
 
+---Consumes the player's grace period if they left the server recently enough.
 ---@param license string
----@return boolean playerTimingOut
-local function isPlayerTimingOut(license)
-    local playerTimingOut = timingOut[license] or false
-    timingOut[license] = nil
-    return playerTimingOut
+---@return boolean
+local function consumeGracePeriod(license)
+    local time = leftAt[license]
+    if not time then return false end
+
+    leftAt[license] = nil
+    return os.time() - time <= gracePeriodSeconds
 end
 
 ---@param waitingSeconds number
@@ -195,16 +232,8 @@ local function awaitPlayerQueue(source, license, deferrals)
         return
     end
 
-    local playerTimingOut = isPlayerTimingOut(license)
-    local data = playerDatas[license]
-
-    if data and not playerTimingOut then
-        deferrals.done(locale('error.already_in_queue'))
-        return
-    end
-
-    if not playerTimingOut then
-        local subQueueIndex
+    local subQueueIndex
+    if not playerDatas[license] then
         for i = 1, #subQueues do
             local predicate = subQueues[i].predicate
             if not predicate or predicate(source) then
@@ -218,15 +247,32 @@ local function awaitPlayerQueue(source, license, deferrals)
             return
         end
 
-        enqueue(license, subQueueIndex)
+        -- a predicate can wait, so the player may have left or reconnected meanwhile
+        if not DoesPlayerExist(source --[[@as string]]) then return end
+    end
+
+    local data = playerDatas[license]
+
+    if data and DoesPlayerExist(data.source --[[@as string]]) then
+        deferrals.done(locale('error.already_in_queue'))
+        return
+    end
+
+    if not data then
+        if consumeGracePeriod(license) then
+            enqueueInGracePeriod(license, subQueueIndex)
+        else
+            enqueue(license, subQueueIndex)
+        end
         data = playerDatas[license]
     end
+    data.source = source
 
     local waitingEmojiIndex = 1 -- for updating the waiting emoji
     local subQueue = subQueues[data.subQueueIndex]
 
     -- wait until the player disconnected or until there are available slots and the player is first in queue
-    while DoesPlayerExist(source --[[@as string]]) and ((GetNumPlayerIndices() + joiningPlayerCount) >= maxPlayers or data.globalPos > 1) do
+    while data.source == source and DoesPlayerExist(source --[[@as string]]) and ((GetNumPlayerIndices() + joiningPlayerCount) >= maxPlayers or data.globalPos > 1) do
         local displayTime = createDisplayTime(data.waitingSeconds, waitingEmojiIndex)
 
         if useAdaptiveCard then
@@ -250,11 +296,13 @@ local function awaitPlayerQueue(source, license, deferrals)
         Wait(1000)
     end
 
+    -- the player reconnected, so the new connection has the place now
+    if data.source ~= source then return end
+
     -- if the player disconnected while waiting in queue
     if not DoesPlayerExist(source --[[@as string]]) then
-        if awaitPlayerTimeout(license) then
-            dequeue(license)
-        end
+        Wait(config.timeoutSeconds * 1000)
+        if data.source == source then dequeue(license) end
         return
     end
 
@@ -268,4 +316,5 @@ end
 return {
     awaitPlayerQueue = awaitPlayerQueue,
     removePlayerJoining = removePlayerJoining,
+    markPlayerLeft = markPlayerLeft,
 }
