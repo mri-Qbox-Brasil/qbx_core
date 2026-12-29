@@ -21,14 +21,18 @@
         "connecting_error": "Ocorreu um erro ao conectar-se ao servidor. (Verifique o console do seu servidor)",
         "no_match_character_registration": "Somente letras são permitidas, espaços extras no final não são permitidos e as palavras devem começar com letra maiúscula nos campos de entrada. No entanto, você pode adicionar palavras com espaços entre elas.",
         "already_in_queue": "Você já está na fila.",
-        "no_subqueue": "Você não foi colocado em nenhuma subfila."
+        "no_subqueue": "Você não foi colocado em nenhuma subfila.",
+        "character_delete_failed": "Falha ao deletar o personagem. Tente novamente.",
+        "character_create_failed": "Falha ao criar o personagem. Tente novamente.",
+        "not_optin": "Você não está ativo no serviço de administrador. (/optin para alternar)"
     },
     "success": {
         "server_opened": "O servidor foi aberto",
         "server_closed": "O servidor foi fechado",
         "teleported_waypoint": "Teleportado para o ponto de referência.",
         "character_deleted": "Personagem deletado!",
-        "character_deleted_citizenid": "Você deletou com sucesso o personagem com ID do Cidadão %s."
+        "character_deleted_citizenid": "Você deletou com sucesso o personagem com ID do Cidadão %s.",
+        "optin_set": "Serviço de administrador: opt-%s realizado."
     },
     "info": {
         "received_paycheck": "Você recebeu seu salário de R$ %s",
@@ -61,7 +65,9 @@
         "birth_date": "Data de Nascimento",
         "select_gender": "Selecionar gênero",
         "confirm_delete": "Tem certeza de que deseja excluir este personagem?",
-        "in_queue": "🐌 Você está %s/%s na fila. (%s) %s"
+        "in_queue": "🐌 Você está %s/%s na fila. (%s) %s",
+        "fetching_user": "Buscando usuário...",
+        "creating_user": "Criando usuário..."
     },
     "command": {
         "tp": {
@@ -170,6 +176,9 @@
             "params": {
                 "message": { "name": "message", "help": "Mensagem para enviar" }
             }
+        },
+        "optin": {
+            "help": "Ativar/Desativar o opt-in para o serviço de administrador (Apenas Admin)"
         }
     }
 }

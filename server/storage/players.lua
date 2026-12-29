@@ -12,16 +12,27 @@ local function createUsersTable()
             `discord` varchar(30) DEFAULT NULL,
             PRIMARY KEY (`userId`)
         ) ENGINE=InnoDB AUTO_INCREMENT=1 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-    ]])
+    ]], function()
+        -- fetchUserByIdentifier resolves a connecting player against these columns.
+        -- Without indexes that is a full scan of `users`, which grows for every player
+        -- that ever joined and turns the connect deferral into a 1s+ stall. Created
+        -- idempotently so existing databases pick them up on resource start.
+        MySQL.query('CREATE INDEX IF NOT EXISTS `idx_users_license` ON `users` (`license`)')
+        MySQL.query('CREATE INDEX IF NOT EXISTS `idx_users_license2` ON `users` (`license2`)')
+        MySQL.query('CREATE INDEX IF NOT EXISTS `idx_users_fivem` ON `users` (`fivem`)')
+        MySQL.query('CREATE INDEX IF NOT EXISTS `idx_users_discord` ON `users` (`discord`)')
+    end)
+end
 
-    -- fetchUserByIdentifier resolves a connecting player against these columns.
-    -- Without indexes that is a full scan of `users`, which grows for every player
-    -- that ever joined and turns the connect deferral into a 1s+ stall. Created
-    -- idempotently so existing databases pick them up on resource start.
-    MySQL.query('CREATE INDEX IF NOT EXISTS `idx_users_license` ON `users` (`license`)')
-    MySQL.query('CREATE INDEX IF NOT EXISTS `idx_users_license2` ON `users` (`license2`)')
-    MySQL.query('CREATE INDEX IF NOT EXISTS `idx_users_fivem` ON `users` (`fivem`)')
-    MySQL.query('CREATE INDEX IF NOT EXISTS `idx_users_discord` ON `users` (`discord`)')
+---qbx_core.sql of 1.18.1 to 1.21.0 limited the name to 50 characters. Players with a longer one could not be saved
+local function widenPlayerNames()
+    local length = MySQL.scalar.await([[
+        SELECT CHARACTER_MAXIMUM_LENGTH FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'players' AND COLUMN_NAME = 'name'
+    ]])
+    if not length or length >= 255 then return end
+
+    MySQL.query('ALTER TABLE `players` MODIFY COLUMN `name` varchar(255) NOT NULL COLLATE utf8mb4_unicode_ci')
 end
 
 ---@param identifiers table<PlayerIdentifier, string>
@@ -56,7 +67,7 @@ local function insertBan(request)
         }
     end
 
-    MySQL.insert.await('INSERT INTO bans (name, license, discord, ip, reason, expire, bannedby) VALUES (?, ?, ?, ?, ?, ?, ?)', {
+    MySQL.insert.await('INSERT INTO bans (name, license, discord, ip, reason, expire, bannedby) VALUES (LEFT(?, 50), ?, ?, ?, ?, ?, ?)', {
         request.name,
         request.license,
         request.discordId,
@@ -121,8 +132,8 @@ local function upsertPlayerEntity(request)
         name = request.playerEntity.name,
         money = json.encode(request.playerEntity.money),
         charinfo = json.encode(request.playerEntity.charinfo),
-        job = json.encode(request.playerEntity.job),
-        gang = json.encode(request.playerEntity.gang),
+        job = json.encode(request.playerEntity.job?.unregistered or request.playerEntity.job),
+        gang = json.encode(request.playerEntity.gang?.unregistered or request.playerEntity.gang),
         position = json.encode(request.position),
         metadata = json.encode(request.playerEntity.metadata),
         last_logged_out = os.date('%Y-%m-%d %H:%M:%S', request.playerEntity.lastLoggedOut)
@@ -202,8 +213,11 @@ end
 local function fetchPlayerEntity(citizenId)
     ---@type PlayerEntityDatabase
     local player = MySQL.single.await('SELECT userId, citizenid, license, name, charinfo, money, job, gang, position, metadata, UNIX_TIMESTAMP(last_logged_out) AS lastLoggedOutUnix FROM players WHERE citizenid = ?', { citizenId })
-    local charinfo = player and json.decode(player.charinfo)
-    return player and {
+    -- The database ignores case and trailing spaces, but online players are looked up by the exact ID
+    if not player or player.citizenid ~= tostring(citizenId) then return end
+
+    local charinfo = json.decode(player.charinfo)
+    return {
         userId = player.userId,
         citizenid = player.citizenid,
         license = player.license,
@@ -216,12 +230,12 @@ local function fetchPlayerEntity(citizenId)
         position = convertPosition(player.position),
         metadata = json.decode(player.metadata),
         lastLoggedOut = player.lastLoggedOutUnix
-    } or nil
+    }
 end
 
 ---@param filters table<string, any>
 local function handleSearchFilters(filters)
-    if not (filters) then return '', {} end
+    if not filters or not next(filters) then return '', {} end
     local holders = {}
     local clauses = {}
     if filters.license then
@@ -299,6 +313,8 @@ end
 ---@param citizenId string
 ---@return boolean success if operation is successful.
 local function deletePlayer(citizenId)
+    if type(citizenId) ~= 'string' then return false end
+
     local query = 'DELETE FROM %s WHERE %s = ?'
     local queries = {}
 
@@ -373,24 +389,28 @@ end
 ---@param citizenid string
 ---@return table<string, integer> jobs
 ---@return table<string, integer> gangs
+---@return table<GroupType, table<string, integer>> unregistered jobs and gangs that are not registered with this grade
 local function fetchPlayerGroups(citizenid)
     local groups = MySQL.query.await('SELECT `group`, type, grade FROM player_groups WHERE citizenid = ?', {citizenid})
-    local jobs = {}
-    local gangs = {}
+    local valid = { [GroupType.JOB] = {}, [GroupType.GANG] = {} }
+    local unregistered = { [GroupType.JOB] = {}, [GroupType.GANG] = {} }
     for i = 1, #groups do
         local group = groups[i]
-        local validGroup = group.type == GroupType.JOB and GetJob(group.group) or GetGang(group.group)
+        local target = unregistered
+        local validGroup = (group.type == GroupType.JOB and GetJob or GetGang)(group.group)
         if not validGroup then
             lib.print.warn(('Invalid group %s found in player_groups table, Does it exist in shared/%ss.lua?'):format(group.group, group.type))
         elseif not validGroup.grades?[group.grade] then
             lib.print.warn(('Invalid grade %s found in player_groups table for %s %s, Does it exist in shared/%ss.lua?'):format(group.grade, group.type, group.group, group.type))
-        elseif group.type == GroupType.JOB then
-            jobs[group.group] = group.grade
-        elseif group.type == GroupType.GANG then
-            gangs[group.group] = group.grade
+        else
+            target = valid
+        end
+
+        if target[group.type] then
+            target[group.type][group.group] = group.grade
         end
     end
-    return jobs, gangs
+    return valid[GroupType.JOB], valid[GroupType.GANG], unregistered
 end
 
 ---@param group string
@@ -442,7 +462,7 @@ local function cleanPlayerGroups()
     local groups = MySQL.query.await('SELECT DISTINCT `group`, type, grade FROM player_groups')
     for i = 1, #groups do
         local group = groups[i]
-        local validGroup = group.type == GroupType.JOB and GetJob(group.group) or GetGang(group.group)
+        local validGroup = (group.type == GroupType.JOB and GetJob or GetGang)(group.group)
         if not validGroup then
             MySQL.query.await('DELETE FROM player_groups WHERE `group` = ? AND type = ?', {group.group, group.type})
             lib.print.info(('Remove invalid %s %s from player_groups table'):format(group.type, group.group))
@@ -453,6 +473,16 @@ local function cleanPlayerGroups()
     end
 
     lib.print.info('Removed invalid groups from player_groups table')
+end
+
+---Other resources can register their jobs and gangs long after this one, so wait until nothing has started for 5 minutes.
+local function waitForServerStart()
+    local lastResourceStart = GetGameTimer()
+    AddEventHandler('onResourceStart', function()
+        lastResourceStart = GetGameTimer()
+    end)
+
+    repeat Wait(60000) until GetGameTimer() - lastResourceStart >= 300000
 end
 
 RegisterCommand('cleanplayergroups', function(source)
@@ -468,12 +498,14 @@ CreateThread(function()
         end
     end
     if GetConvar('qbx:cleanPlayerGroups', 'false') == 'true' then
+        waitForServerStart()
         cleanPlayerGroups()
     end
 end)
 
 return {
     createUsersTable = createUsersTable,
+    widenPlayerNames = widenPlayerNames,
     createUser = createUser,
     fetchUserByIdentifier = fetchUserByIdentifier,
     insertBan = insertBan,

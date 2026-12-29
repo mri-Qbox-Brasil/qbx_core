@@ -20,11 +20,14 @@
 ---@class SubQueue : SubQueueConfig
 ---@field positions table<string, number> Player license to sub-queue position map.
 ---@field size number
+---@field graceSize number Amount of players at the front of the sub-queue who are within their grace period.
 
 ---@class PlayerQueueData
+---@field source? Source connection that holds the place
 ---@field waitingSeconds number
 ---@field subQueueIndex number
 ---@field globalPos number
+---@field inGracePeriod? boolean
 
 ---@class Deferrals https://docs.fivem.net/docs/scripting-reference/events/list/playerConnecting/#deferring-connections
 ---@field defer fun() initialize deferrals for the current resource. Required to wait at least 1 tick before calling other deferrals methods.
@@ -98,7 +101,7 @@
 ---@field fetchIsUnique fun(type: UniqueIdType, value: string|number): boolean
 ---@field addPlayerToJob fun(citizenid: string, group: string, grade: integer)
 ---@field addPlayerToGang fun(citizenid: string, group: string, grade: integer)
----@field fetchPlayerGroups fun(citizenid: string): table<string, integer>, table<string, integer> jobs, gangs
+---@field fetchPlayerGroups fun(citizenid: string): table<string, integer>, table<string, integer>, table<GroupType, table<string, integer>> jobs, gangs, unregistered
 ---@field removePlayerFromJob fun(citizenid: string, group: string)
 ---@field removePlayerFromGang fun(citizenid: string, group: string)
 
@@ -199,6 +202,7 @@
 ---@field isboss boolean
 ---@field bankAuth boolean
 ---@field grade {name: string, level: number}
+---@field unregistered? PlayerJob stored job while it or its grade is not registered
 
 ---@class PlayerGang
 ---@field name string
@@ -206,6 +210,7 @@
 ---@field isboss boolean
 ---@field bankAuth boolean
 ---@field grade {name: string, level: number}
+---@field unregistered? PlayerGang stored gang while it or its grade is not registered
 
 ---@class PlayerSkin
 ---@field citizenid string
